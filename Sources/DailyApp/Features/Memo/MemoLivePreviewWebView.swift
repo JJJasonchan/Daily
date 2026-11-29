@@ -36,7 +36,7 @@ enum MemoLivePreviewResources {
 
 enum MemoLivePreviewPage {
     /// 组件的 KaTeX 走 MathML 输出，不需要字体和样式表，单个脚本即全部依赖。
-    static func html(script: String, initialText: String) -> String {
+    static func html(script: String, initialText: String, quickMode: Bool = false) -> String {
         let payload = jsonString(initialText)
         return """
         <!doctype html>
@@ -104,7 +104,7 @@ enum MemoLivePreviewPage {
             memo = window.MemoLivePreview.createMemoEditor(host, {
               doc: \(payload),
               onChange: function (text) {
-                if (applyingExternal) { return; }
+                if (applyingExternal || (\(quickMode) && memo?.view.composing)) { return; }
                 post({ type: 'change', text: text });
               }
             });
@@ -121,6 +121,20 @@ enum MemoLivePreviewPage {
             if (accent) { document.documentElement.style.setProperty('--memo-accent', accent); }
           };
           window.__memoFocus = function () { try { memo.view.focus(); } catch (e) {} };
+          window.__memoGetDoc = function () { return memo.getDoc(); };
+          if (\(quickMode)) {
+            host.addEventListener('compositionend', function () {
+              requestAnimationFrame(function () { post({ type: 'change', text: memo.getDoc() }); });
+            });
+            host.addEventListener('keydown', function (event) {
+              if (event.isComposing || memo.view.composing) { return; }
+              if (event.key === 'Escape' || (event.key === 'Enter' && event.metaKey)) {
+                event.preventDefault();
+                event.stopPropagation();
+                post({ type: 'close', text: memo.getDoc() });
+              }
+            }, true);
+          }
           post({ type: 'ready' });
         })();
         </script>
@@ -143,12 +157,18 @@ enum MemoLivePreviewPage {
 struct MemoLivePreviewWebView: NSViewRepresentable {
     var text: String
     var onChange: (String) -> Void
-    var onReady: (() -> Void)?
+    var quickActions: QuickActions? = nil
+
+    struct QuickActions {
+        let onReady: (WKWebView) -> Void
+        let onClose: (String) -> Void
+        let onFailure: () -> Void
+    }
 
     @Environment(\.colorScheme) private var colorScheme
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onChange: onChange, onReady: onReady)
+        Coordinator(onChange: onChange, quickActions: quickActions)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -166,7 +186,7 @@ struct MemoLivePreviewWebView: NSViewRepresentable {
         do {
             let script = try MemoLivePreviewResources.script()
             webView.loadHTMLString(
-                MemoLivePreviewPage.html(script: script, initialText: text),
+                MemoLivePreviewPage.html(script: script, initialText: text, quickMode: quickActions != nil),
                 baseURL: nil
             )
         } catch {
@@ -177,7 +197,7 @@ struct MemoLivePreviewWebView: NSViewRepresentable {
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onChange = onChange
-        context.coordinator.onReady = onReady
+        context.coordinator.quickActions = quickActions
         context.coordinator.applyTheme(colorScheme, to: webView)
         context.coordinator.applyIfNeeded(text, to: webView)
     }
@@ -190,7 +210,7 @@ struct MemoLivePreviewWebView: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var onChange: (String) -> Void
-        var onReady: (() -> Void)?
+        var quickActions: QuickActions?
         weak var webView: WKWebView?
 
         private var isReady = false
@@ -198,9 +218,9 @@ struct MemoLivePreviewWebView: NSViewRepresentable {
         private var pendingText: String?
         private var appliedScheme: ColorScheme?
 
-        init(onChange: @escaping (String) -> Void, onReady: (() -> Void)?) {
+        init(onChange: @escaping (String) -> Void, quickActions: QuickActions?) {
             self.onChange = onChange
-            self.onReady = onReady
+            self.quickActions = quickActions
             self.lastKnownText = ""
         }
 
@@ -221,7 +241,9 @@ struct MemoLivePreviewWebView: NSViewRepresentable {
                     )
                     self.pendingText = nil
                 }
-                onReady?()
+                if let webView { quickActions?.onReady(webView) }
+            case "close":
+                if let text = payload["text"] as? String { quickActions?.onClose(text) }
             case "change":
                 guard let text = payload["text"] as? String else { return }
                 lastKnownText = text
@@ -258,7 +280,8 @@ struct MemoLivePreviewWebView: NSViewRepresentable {
 
         func report(_ error: Error) {
             lastKnownText = ""
-            onReady?()
+            let onFailure = quickActions?.onFailure
+            Task { @MainActor in onFailure?() }
             NSLog("[MemoLivePreview] %@", error.localizedDescription)
         }
 

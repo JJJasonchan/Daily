@@ -52,8 +52,20 @@ install -m 755 -- "$binary_dir/Daily" "$staging_dir/Contents/MacOS/Daily"
 install_name_tool -add_rpath @executable_path/../Frameworks "$staging_dir/Contents/MacOS/Daily"
 install -m 644 -- "$plist_path" "$staging_dir/Contents/Info.plist"
 install -m 644 -- "$project_dir/Sources/DailyApp/Resources/AppIcon.icns" "$staging_dir/Contents/Resources/AppIcon.icns"
+
+web_source_dir="$project_dir/Sources/DailyApp/Resources/Web"
+if [[ -d "$web_source_dir" ]]; then
+    mkdir -p "$staging_dir/Contents/Resources/Web"
+    for asset in "$web_source_dir"/*.js; do
+        [[ -e "$asset" ]] || continue
+        install -m 644 -- "$asset" "$staging_dir/Contents/Resources/Web/$(basename -- "$asset")"
+    done
+fi
 mkdir -p "$staging_dir/Contents/Frameworks"
 cp -R "$binary_dir/Sparkle.framework" "$staging_dir/Contents/Frameworks/"
+
+# SwiftPM 下载的 xcframework 可能带 FinderInfo / fileprovider 扩展属性，codesign 会拒绝签名。
+xattr -cr "$staging_dir" 2>/dev/null || true
 
 codesign --force --deep --sign - "$staging_dir"
 codesign --verify --deep --strict "$staging_dir"

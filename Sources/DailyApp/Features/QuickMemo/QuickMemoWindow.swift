@@ -1,42 +1,49 @@
 import AppKit
-import DailyCore
+import Observation
 import SwiftUI
+import WebKit
 
 private final class QuickMemoPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-
-    func focusEditor() {
-        guard let contentView else { return }
-        contentView.layoutSubtreeIfNeeded()
-        if let editor = textEditor(in: contentView) {
-            makeFirstResponder(editor)
-        }
-    }
-
-    private func textEditor(in view: NSView) -> NSTextView? {
-        if let editor = view as? NSTextView { return editor }
-        return view.subviews.lazy.compactMap { self.textEditor(in: $0) }.first
-    }
 }
 
 /// Floating quick-memo window invoked by global shortcut Command-Shift-M.
 @MainActor
+@Observable
 final class QuickMemoWindow {
-    private var window: NSPanel?
+    @ObservationIgnored private var window: NSPanel?
+    @ObservationIgnored private weak var editor: WKWebView?
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
     private let model: AppModel
+    private var memoID = UUID()
+    private var lastSavedText = ""
+    private var isFinishing = false
+
+    private(set) var text = ""
+    private(set) var saveFailed = false
+    private(set) var previewFailed = false
+    var isVisible: Bool { window?.isVisible == true }
 
     init(model: AppModel) {
         self.model = model
     }
 
     func show() {
-        if let existing = window, existing.isVisible {
-            existing.appearance = NSAppearance.from(colorSchemeMode: model.colorSchemeMode)
-            existing.makeKeyAndOrderFront(nil)
+        if let window, window.isVisible {
+            window.appearance = NSAppearance.from(colorSchemeMode: model.colorSchemeMode)
             NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            focusEditor()
             return
         }
+
+        memoID = UUID()
+        text = ""
+        lastSavedText = ""
+        saveFailed = false
+        previewFailed = false
+        editor = nil
 
         let panel = QuickMemoPanel(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 270),
@@ -47,47 +54,115 @@ final class QuickMemoWindow {
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.appearance = NSAppearance.from(colorSchemeMode: model.colorSchemeMode)
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.center()
+        panel.contentView = NSHostingView(rootView: QuickMemoContent(
+            memo: self,
+            colorScheme: model.colorSchemeMode.swiftUIColorScheme
+        ))
 
-        let host = NSHostingView(
-            rootView: QuickMemoContent(model: model, onDismiss: { [weak self] in
-                self?.window?.orderOut(nil)
-            })
-        )
-        panel.contentView = host
-        self.window = panel
+        window = panel
         NSApp.activate(ignoringOtherApps: true)
         panel.orderFrontRegardless()
         panel.makeKey()
-        panel.focusEditor()
+    }
+
+    fileprivate func editorReady(_ view: WKWebView) {
+        guard isVisible, view.window === window else { return }
+        editor = view
+        focusEditor()
+    }
+
+    private func focusEditor() {
+        guard let editor else { return }
+        window?.makeFirstResponder(editor)
+        editor.evaluateJavaScript("window.__memoFocus()")
+    }
+
+    fileprivate func usePlainText() {
+        editor = nil
+        previewFailed = true
+    }
+
+    fileprivate func changeText(_ newValue: String) {
+        guard isVisible, newValue != text else { return }
+        text = newValue
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return
+            }
+            self?.save()
+        }
+    }
+
+    @discardableResult
+    private func save() -> Bool {
+        guard text != lastSavedText,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            saveFailed = false
+            return true
+        }
+        guard model.saveQuickMemo(id: memoID, body: text) else {
+            saveFailed = true
+            return false
+        }
+        lastSavedText = text
+        saveFailed = false
+        return true
+    }
+
+    @discardableResult
+    func finish(editorsText: String? = nil) async -> Bool {
+        guard isVisible, !isFinishing else { return !isVisible }
+        isFinishing = true
+        defer { isFinishing = false }
+
+        if let editorsText {
+            text = editorsText
+        } else if let editor {
+            do {
+                if let latest = try await editor.evaluateJavaScript("window.__memoGetDoc()") as? String {
+                    text = latest
+                }
+            } catch {
+                // The most recent editor change remains available if the web process exited.
+            }
+        }
+
+        saveTask?.cancel()
+        saveTask = nil
+        guard save() else { return false }
+        window?.orderOut(nil)
+        window = nil
+        editor = nil
+        return true
     }
 }
 
-// MARK: - SwiftUI Content
-
 private struct QuickMemoContent: View {
-    @Bindable var model: AppModel
-    let onDismiss: () -> Void
-
-    @State private var text = ""
-    @State private var isSaving = false
-    @FocusState private var isFocused: Bool
+    let memo: QuickMemoWindow
+    let colorScheme: ColorScheme?
+    @FocusState private var focusPlainText: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Label("快速备忘录", systemImage: "square.and.pencil")
-                    .font(.headline)
-                    .labelStyle(QuickMemoTitleStyle())
+                Label {
+                    Text("快速备忘录")
+                } icon: {
+                    Image(systemName: "square.and.pencil")
+                        .foregroundStyle(ColorTokens.accent)
+                }
+                .font(.headline)
                 Spacer()
-                Button(action: onDismiss) {
+                Button(action: close) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -96,51 +171,53 @@ private struct QuickMemoContent: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭备忘录")
+                .keyboardShortcut(.return, modifiers: .command)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
 
             ZStack(alignment: .topLeading) {
-                if text.isEmpty {
+                if memo.text.isEmpty {
                     Text("写下想记住的事…")
                         .foregroundStyle(.secondary)
-                        .padding(.leading, 5)
+                        .padding(.leading, 18)
+                        .padding(.top, 14)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-
-                TextEditor(text: $text)
-                    .scrollContentBackground(.hidden)
-                    .focused($isFocused)
-                    .accessibilityLabel("备忘录内容")
+                if memo.previewFailed {
+                    TextEditor(text: Binding(get: { memo.text }, set: memo.changeText))
+                        .padding(.horizontal, 13)
+                        .scrollContentBackground(.hidden)
+                        .focused($focusPlainText)
+                        .defaultFocus($focusPlainText, true)
+                        .onKeyPress(.escape) {
+                            close()
+                            return .handled
+                        }
+                } else {
+                    MemoLivePreviewWebView(
+                        text: memo.text,
+                        onChange: memo.changeText,
+                        quickActions: .init(
+                            onReady: memo.editorReady,
+                            onClose: { text in Task { await memo.finish(editorsText: text) } },
+                            onFailure: memo.usePlainText
+                        )
+                    )
+                }
             }
-            .font(.body)
-            .padding(.horizontal, 13)
-            .padding(.bottom, 10)
             .frame(maxHeight: .infinity)
 
-            Divider()
-
-            HStack {
-                Text("Esc 取消")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button(action: save) {
-                    HStack(spacing: 8) {
-                        Text("保存")
-                        Text("⌘↩")
-                            .font(.caption)
-                            .accessibilityHidden(true)
-                    }
+            if memo.saveFailed || memo.previewFailed {
+                HStack {
+                    Text(memo.saveFailed ? "保存失败，内容仍在此窗口。" : "预览暂不可用，可以继续输入。")
+                        .font(.caption)
+                    Spacer()
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(trimmedText.isEmpty || isSaving)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.primary.opacity(0.035))
         }
         .frame(width: 400, height: 270)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -150,41 +227,11 @@ private struct QuickMemoContent: View {
                 .strokeBorder(.primary.opacity(0.14), lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .preferredColorScheme(model.colorSchemeMode.swiftUIColorScheme)
+        .preferredColorScheme(colorScheme)
         .tint(ColorTokens.accent)
-        .defaultFocus($isFocused, true)
-        .onAppear {
-            isFocused = true
-        }
-        .onKeyPress(KeyEquivalent.escape) {
-            onDismiss()
-            return KeyPress.Result.handled
-        }
     }
 
-    private var trimmedText: String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func save() {
-        guard !trimmedText.isEmpty, !isSaving else { return }
-        isSaving = true
-        Task { @MainActor in
-            let result = await model.addMemo(text)
-            isSaving = false
-            if result.shouldDismissEditor {
-                text = ""
-                onDismiss()
-            }
-        }
-    }
-}
-
-private struct QuickMemoTitleStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 8) {
-            configuration.icon.foregroundStyle(ColorTokens.accent)
-            configuration.title
-        }
+    private func close() {
+        Task { await memo.finish() }
     }
 }

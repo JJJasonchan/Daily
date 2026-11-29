@@ -289,8 +289,7 @@ struct TaskEditorView: View {
             .accessibilityValue(formattedDate)
             .popover(isPresented: $showsDatePicker) {
                 VStack {
-                    DatePicker(label, selection: $customDate, in: todayDate..., displayedComponents: .date)
-                        .datePickerStyle(.graphical)
+                    TaskMonthCalendar(selection: $customDate, minimumDate: todayDate)
                     Button("确定") {
                         scheduledDate = customDate
                         showsDatePicker = false

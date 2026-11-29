@@ -49,6 +49,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let memo = sharedQuickMemo, memo.isVisible else { return .terminateNow }
+        Task { @MainActor in
+            sender.reply(toApplicationShouldTerminate: await memo.finish())
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if let monitor = globalMonitor {
             NSEvent.removeMonitor(monitor)

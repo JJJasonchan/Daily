@@ -39,6 +39,32 @@ public final class MemoService {
         try repository.save()
     }
 
+    public func saveQuickMemo(id: UUID, body: String, now: Date = .now) throws {
+        _ = try validatedBody(body)
+        if let memo = try repository.memo(id: id) {
+            let previousBody = memo.body
+            let previousUpdatedAt = memo.updatedAt
+            memo.body = body
+            memo.updatedAt = now
+            do {
+                try repository.save()
+            } catch {
+                memo.body = previousBody
+                memo.updatedAt = previousUpdatedAt
+                throw error
+            }
+        } else {
+            let memo = Memo(id: id, body: body, createdAt: now, updatedAt: now)
+            repository.insert(memo)
+            do {
+                try repository.save()
+            } catch {
+                repository.remove(memo)
+                throw error
+            }
+        }
+    }
+
     public func delete(id: UUID) throws {
         guard let memo = try repository.memo(id: id) else {
             throw MemoServiceError.memoNotFound

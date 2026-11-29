@@ -381,6 +381,17 @@ final class AppModel {
         reloadAfterMemoMutation()
     }
 
+    func saveQuickMemo(id: UUID, body: String) -> Bool {
+        do {
+            try memoService.saveQuickMemo(id: id, body: body, now: dayProvider.now)
+        } catch {
+            errorMessage = memoErrorMessage(for: error, fallback: "保存备忘录失败。请重试。")
+            return false
+        }
+        reloadAfterMemoMutation()
+        return true
+    }
+
     func loadMemos() {
         do {
             try reloadMemos()
