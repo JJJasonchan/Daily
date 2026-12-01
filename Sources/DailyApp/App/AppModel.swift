@@ -195,6 +195,7 @@ final class AppModel {
     private var lifecycleRefreshTask: Task<Void, Never>?
     private var completionCommandTail: Task<Void, Never>?
     private var queuedCompletionCommands: [UUID: QueuedCompletionCommand] = [:]
+    private var latestCompletionCommandByTaskID: [UUID: UUID] = [:]
     private var latestSubmittedCompletionCommandID: UUID?
 
     init(
@@ -315,6 +316,8 @@ final class AppModel {
             }
         }
         todayTasks = loadedTasks
+        let loadedIDs = Set(loadedTasks.map(\.id))
+        latestCompletionCommandByTaskID = latestCompletionCommandByTaskID.filter { loadedIDs.contains($0.key) }
         upcomingTasks = loadedUpcoming
         taskDataRevision &+= 1
         templates = loadedTemplates
@@ -612,11 +615,12 @@ final class AppModel {
 
     func enqueueCompletion(
         _ task: DailyTask,
-        completed: Bool
+        completed: Bool,
+        commandID: UUID = UUID()
     ) -> CompletionCommand {
         let predecessor = completionCommandTail
-        let commandID = UUID()
         latestSubmittedCompletionCommandID = commandID
+        latestCompletionCommandByTaskID[task.id] = commandID
         queuedCompletionCommands[task.id] = QueuedCompletionCommand(
             id: commandID,
             targetCompletion: completed
@@ -652,6 +656,10 @@ final class AppModel {
 
     func pendingCompletionTarget(taskID: UUID) -> Bool? {
         queuedCompletionCommands[taskID]?.targetCompletion
+    }
+
+    func isLatestCompletionCommand(taskID: UUID, commandID: UUID) -> Bool {
+        latestCompletionCommandByTaskID[taskID] == commandID
     }
 
     private func performSetCompletion(
@@ -700,6 +708,7 @@ final class AppModel {
         guard isUndoAvailable(token) else {
             return Task {}
         }
+        latestCompletionCommandByTaskID[token.taskID] = nil
         let predecessor = completionCommandTail
         let command = Task { @MainActor [weak self] in
             await predecessor?.value

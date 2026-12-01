@@ -123,7 +123,8 @@ final class DayRolloverServiceTests: XCTestCase {
 
     func testRebuildRunsOnceWithIncompleteTasksFromTodayForward() async throws {
         let incomplete = DailyTask(templateID: UUID(), dayKey: "2026-08-12", titleSnapshot: "Open")
-        let future = DailyTask(templateID: UUID(), dayKey: "2026-08-15", titleSnapshot: "Planned")
+        let planned = TaskTemplate(title: "Planned", kind: .once)
+        let future = DailyTask(templateID: planned.id, dayKey: "2026-08-15", titleSnapshot: "Planned")
         let completed = DailyTask(
             templateID: UUID(),
             dayKey: "2026-08-12",
@@ -132,6 +133,7 @@ final class DayRolloverServiceTests: XCTestCase {
         )
         let old = DailyTask(templateID: UUID(), dayKey: "2026-08-11", titleSnapshot: "Old")
         let repository = TestTaskRepository(
+            templates: [planned],
             tasks: [incomplete, completed, old, future],
             settings: AppSettings(lastProcessedDayKey: "2026-08-12")
         )

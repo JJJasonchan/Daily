@@ -17,11 +17,20 @@ enum ColorTokens {
     static let completionGreen = Color(
         nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return isDark
-                ? NSColor(srgbRed: 0.34, green: 0.80, blue: 0.50, alpha: 1) // #57CC80
-                : NSColor(srgbRed: 0.18, green: 0.62, blue: 0.38, alpha: 1) // #2E9E61
+            return completionGreenColor(darkAppearance: isDark)
         }
     )
+
+    static func completionGreenColor(darkAppearance: Bool) -> NSColor {
+        darkAppearance
+            ? NSColor(srgbRed: 0.34, green: 0.80, blue: 0.50, alpha: 1)
+            : NSColor(srgbRed: 0.18, green: 0.62, blue: 0.38, alpha: 1)
+    }
+
+    static func completionGreenCSS(darkAppearance: Bool) -> String {
+        let color = completionGreenColor(darkAppearance: darkAppearance)
+        return "color(srgb \(color.redComponent) \(color.greenComponent) \(color.blueComponent))"
+    }
 
     static let accentSoft = accent.opacity(0.14)
     static let accentLight = accent.opacity(0.10)

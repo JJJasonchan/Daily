@@ -351,6 +351,7 @@ final class MenuBarStateTests: XCTestCase {
             rolloverService: rolloverService,
             reminderSettingsService: reminderSettingsService,
             repository: repository,
+            memoService: MemoService(repository: InMemoryMemoRepository()),
             dayProvider: provider,
             notificationService: notificationService,
             lifecycleObserver: lifecycle,

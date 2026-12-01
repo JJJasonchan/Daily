@@ -15,7 +15,9 @@ struct ReorderableTaskList: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: AppModel
 
+    let pendingTasks: [DailyTask]
     let isCompleted: (DailyTask) -> Bool
+    let completionPhase: (UUID) -> TodayCompletionFeedback.Phase?
     let onToggle: (DailyTask) -> Void
     let onEdit: (DailyTask) -> Void
     let onDelete: (DailyTask, DeleteScope) -> Void
@@ -48,7 +50,6 @@ struct ReorderableTaskList: View {
     }
 
     private var swipeLayout: TodaySwipeLayout { TodaySwipeLayout(rowWidth: rowWidth) }
-    @State private var hasEntered = false
     @State private var metadata = TodayMetadataSelection()
     @State private var metadataAnimation = TodayMetadataAnimation()
     @FocusState private var metadataFocus: UUID?
@@ -57,21 +58,28 @@ struct ReorderableTaskList: View {
         let tasks = visibleTasks
         let activeID = activeTaskID
         let startIndex = dragStartIndex
+        let leavingCount = tasks.count { completionPhase($0.id) == .leaving }
+        let isSwipedRowFolding = tasks.contains { $0.id == foldingSwipeID && completionPhase($0.id) != .leaving }
+        let height = totalHeight(for: tasks.count - leavingCount) - (isSwipedRowFolding ? Self.rowHeight : 0)
 
         ZStack(alignment: .topLeading) {
             // 底层：所有任务行（被拖的行透明度=0）
-            VStack(spacing: Self.rowSpacing) {
+            VStack(spacing: 0) {
                 ForEach(Array(tasks.enumerated()), id: \.element.id) { index, task in
+                    let phase = completionPhase(task.id)
+                    let isBouncing = phase == .bouncing
+                    let isLeaving = phase == .leaving
+                    let slotHeight = task.id == foldingSwipeID ? Self.rowSpacing : Self.rowStride
+
                     taskRow(task, isDragging: activeID == task.id)
-                        .opacity(activeID == task.id ? 0 : entranceOpacity)
-                        .offset(y: neighborYOffset(index: index) + entranceOffset(index))
-                        .animation(
-                            reduceMotion
-                                ? nil
-                                : .spring(duration: 0.40, bounce: 0.16)
-                                    .delay(Double(index) * 0.045),
-                            value: hasEntered
-                        )
+                        .frame(height: isLeaving ? 0 : slotHeight, alignment: .top)
+                        .clipped()
+                        .opacity(activeID == task.id || isLeaving ? 0 : 1)
+                        .scaleEffect(isBouncing ? 1.032 : (isLeaving ? 0.97 : 1))
+                        .offset(y: neighborYOffset(index: index) + (isBouncing ? -5 : 0))
+                        .allowsHitTesting(!isLeaving)
+                        .accessibilityHidden(isLeaving)
+                        .zIndex(isBouncing ? 1 : 0)
                 }
             }
             .animation(.interpolatingSpring(duration: 0.30, bounce: 0.12), value: dragTranslation)
@@ -84,7 +92,7 @@ struct ReorderableTaskList: View {
                     .shadow(color: .primary.opacity(0.22), radius: 16, y: 8)
             }
         }
-        .frame(height: totalHeight(for: tasks.count) - (tasks.contains { $0.id == foldingSwipeID } ? Self.rowHeight : 0), alignment: .top)
+        .frame(height: height, alignment: .top)
         .coordinateSpace(name: dragSpace)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
         .background {
@@ -120,30 +128,6 @@ struct ReorderableTaskList: View {
             metadata = TodayMetadataSelection()
             metadataAnimation.reset()
         }
-        .onAppear {
-            guard !hasEntered else { return }
-            if reduceMotion {
-                hasEntered = true
-            } else {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(60))
-                    withAnimation {
-                        hasEntered = true
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 入场动画
-
-    private var entranceOpacity: Double {
-        reduceMotion || hasEntered ? 1 : 0
-    }
-
-    private func entranceOffset(_ index: Int) -> CGFloat {
-        guard !reduceMotion, !hasEntered else { return 0 }
-        return 10
     }
 
     // MARK: - 邻居行偏移
@@ -171,7 +155,7 @@ struct ReorderableTaskList: View {
     private var visibleTasks: [DailyTask] {
         switch dragState {
         case .idle:
-            return model.todayTasks.filter { !isCompleted($0) }
+            return pendingTasks
         case .dragging(let snap, _, _), .settling(let snap, _, _, _):
             return snap
         }
@@ -271,7 +255,9 @@ struct ReorderableTaskList: View {
                     onEdit(task)
                 },
                 onDelete: { scope in onDelete(task, scope) },
-                metadataInteraction: metadataInteraction(for: task.id, isDragging: isDragging)
+                metadataInteraction: metadataInteraction(for: task.id, isDragging: isDragging),
+                completionPhase: completionPhase(task.id),
+                providesCompletionAnchor: !isDragging && activeTaskID != task.id
             )
             .offset(x: -exposure)
             .simultaneousGesture(

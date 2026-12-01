@@ -60,9 +60,11 @@ struct CompletionPresentationState: Equatable, Sendable {
 
 struct TodayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var model: AppModel
 
     @State private var completionPresentation = CompletionPresentationState()
+    @State private var completionFeedback = TodayCompletionFeedback()
     @State private var undoDismissalTask: Task<Void, Never>?
     @State private var pendingFutureDeletion: DailyTask?
     @State private var pendingSwipeDeletion: DailyTask?
@@ -80,6 +82,11 @@ struct TodayView: View {
     }
 
     var body: some View {
+        let pendingTasks = incompleteTasks
+        let isPendingSectionClosing = !pendingTasks.isEmpty && pendingTasks.allSatisfy {
+            completionFeedback.entries[$0.id]?.phase == .leaving
+        }
+
         ZStack(alignment: .bottomTrailing) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -88,20 +95,29 @@ struct TodayView: View {
                     if model.todayTasks.isEmpty {
                         emptyState
                     } else {
-                        if !incompleteTasks.isEmpty {
+                        if !pendingTasks.isEmpty {
                             ReorderableTaskList(
                                 model: model,
+                                pendingTasks: pendingTasks,
                                 isCompleted: effectiveCompletion,
+                                completionPhase: { completionFeedback.entries[$0]?.phase },
                                 onToggle: toggle,
                                 onEdit: edit,
                                 onDelete: requestDelete,
                                 onSwipeDelete: swipeDelete
                             )
-                            .padding(10)
+                            .fluidRowHighlightScope(cornerRadius: TaskRow.cornerRadius)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, isPendingSectionClosing ? 0 : 10)
                             .glassModule(interactive: false, cornerRadius: 18)
+                            .transition(.identity)
 
                             // Inline quick-add row
                             inlineQuickAddRow
+                                .frame(height: isPendingSectionClosing ? 0 : nil, alignment: .top)
+                                .clipped()
+                                .opacity(isPendingSectionClosing ? 0 : 1)
+                                .transition(.opacity)
                         }
 
                         // Completed section
@@ -113,11 +129,20 @@ struct TodayView: View {
                         upcomingSection
                     }
                 }
-                .fluidRowHighlightScope(cornerRadius: TaskRow.cornerRadius)
                 .frame(maxWidth: 760)
                 .padding(.horizontal, 28)
                 .padding(.vertical, 26)
                 .frame(maxWidth: .infinity)
+            }
+            .overlayPreferenceValue(TodayCompletionButtonAnchors.self) { anchors in
+                if !reduceMotion {
+                    GeometryReader { geometry in
+                        completionOverlay(anchors: anchors, geometry: geometry)
+                    }
+                    .clipped()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
             }
 
             if let undoToken = visibleUndoToken {
@@ -157,6 +182,16 @@ struct TodayView: View {
         }
         .onDisappear {
             undoDismissalTask?.cancel()
+            clearCompletionFeedback()
+        }
+        .onChange(of: model.currentDay) {
+            clearCompletionFeedback()
+        }
+        .onChange(of: reduceMotion) {
+            if reduceMotion { clearCompletionFeedback() }
+        }
+        .onChange(of: eligibleFeedbackTaskIDs) { _, completedIDs in
+            completionFeedback.retainOnly(taskIDs: completedIDs)
         }
         .confirmationDialog(
             "停止以后重复？",
@@ -438,22 +473,111 @@ struct TodayView: View {
             ?? (task.completedAt != nil)
     }
 
+    private var eligibleFeedbackTaskIDs: Set<UUID> {
+        Set(model.todayTasks.compactMap { task in
+            guard let entry = completionFeedback.entries[task.id],
+                  model.isLatestCompletionCommand(taskID: task.id, commandID: entry.commandID),
+                  effectiveCompletion(task) else { return nil }
+            return task.id
+        })
+    }
+
+    private func completionOverlay(
+        anchors: [UUID: TodayCompletionButtonAnchors.ButtonAnchor], geometry: GeometryProxy
+    ) -> some View {
+        let viewport = CGRect(origin: .zero, size: geometry.size)
+        let items = completionFeedback.entries.compactMap { taskID, entry -> TodayCompletionSVGView.Item? in
+            guard entry.phase == .playing || entry.phase == .drawing else { return nil }
+            let anchor = anchors[taskID]
+            let frame = anchor.map { geometry[$0.bounds] }
+            if entry.phase == .playing {
+                guard let frame, !frame.isEmpty, viewport.intersects(frame) else { return nil }
+            }
+            let darkAppearance = colorScheme == .dark || anchor?.isHighlighted == true
+            return TodayCompletionSVGView.Item(
+                taskID: taskID, commandID: entry.commandID,
+                frame: frame ?? CGRect(x: -28, y: -28, width: 28, height: 28),
+                idleTint: darkAppearance ? "#F5DE00" : "#A38C00",
+                completionTint: ColorTokens.completionGreenCSS(darkAppearance: darkAppearance)
+            )
+        }.sorted { $0.commandID.uuidString < $1.commandID.uuidString }
+
+        let surface = TodayCompletionSVGView.Surface(items: items)
+        return TodayCompletionSVGView(
+            items: surface.items,
+            onReady: { ready in
+                if !ready { clearCompletionFeedback() }
+            },
+            onStarted: { taskID, commandID in
+                completionFeedback.start(taskID: taskID, commandID: commandID)
+            },
+            onFinished: animateCompletionExit
+        )
+        .frame(width: surface.bounds.width, height: surface.bounds.height)
+        .position(x: surface.bounds.midX, y: surface.bounds.midY)
+        .transaction { $0.animation = nil }
+    }
+
+    private func animateCompletionExit(taskID: UUID, commandID: UUID) {
+        guard completionFeedback.entries[taskID] == .init(commandID: commandID, phase: .drawing)
+        else { return }
+
+        let exit = Animation.easeInOut(duration: 0.22)
+        withAnimation(.spring(duration: 0.28, bounce: 0.32), completionCriteria: .logicallyComplete) {
+            completionFeedback.beginBounce(taskID: taskID, commandID: commandID)
+        } completion: {
+            guard completionFeedback.entries[taskID] == .init(commandID: commandID, phase: .bouncing)
+            else { return }
+            withAnimation(exit, completionCriteria: .logicallyComplete) {
+                completionFeedback.beginExit(taskID: taskID, commandID: commandID)
+            } completion: {
+                withAnimation(exit) {
+                    completionFeedback.finish(taskID: taskID, commandID: commandID)
+                }
+            }
+        }
+    }
+
+    private func clearCompletionFeedback() {
+        completionFeedback = TodayCompletionFeedback()
+    }
+
     private func toggle(_ task: DailyTask) {
         let targetCompletion = !effectiveCompletion(task)
         let animation = motion.animation
+        let day = model.currentDay
 
-        let command = model.enqueueCompletion(task, completed: targetCompletion)
-        withAnimation(animation) {
+        let commandID = UUID()
+        // Pin the row before the optimistic model update can move it between sections.
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = !targetCompletion
+        let command = withTransaction(transaction) {
+            completionFeedback.submit(
+                taskID: task.id, commandID: commandID, targetCompletion: targetCompletion,
+                canAnimate: !reduceMotion
+            )
+            let command = model.enqueueCompletion(task, completed: targetCompletion, commandID: commandID)
             completionPresentation.submit(command)
+            return command
         }
         Task { @MainActor in
             let token = await command.value
             let didPublishToken: Bool = withAnimation(animation) {
-                completionPresentation.complete(command, token: token)
+                let published = completionPresentation.complete(command, token: token)
+                let stillCompleted = model.currentDay == day && eligibleFeedbackTaskIDs.contains(task.id)
+                completionFeedback.resolve(taskID: task.id, commandID: command.id,
+                                           didSave: token != nil, stillCompleted: stillCompleted)
+                return published
             }
             if let token, didPublishToken,
                completionPresentation.undoToken == token {
                 scheduleUndoDismissal(for: token)
+            }
+            if completionFeedback.entries[task.id] == .init(commandID: command.id, phase: .playing) {
+                try? await Task.sleep(for: .milliseconds(750))
+                withAnimation(animation) {
+                    completionFeedback.finishIfNotStarted(taskID: task.id, commandID: command.id)
+                }
             }
         }
     }
@@ -539,11 +663,11 @@ struct TodayView: View {
     // MARK: - Task grouping
 
     private var incompleteTasks: [DailyTask] {
-        model.todayTasks.filter { !effectiveCompletion($0) }
+        model.todayTasks.filter { !effectiveCompletion($0) || completionFeedback.entries[$0.id] != nil }
     }
 
     private var completedTasks: [DailyTask] {
-        model.todayTasks.filter { effectiveCompletion($0) }
+        model.todayTasks.filter { effectiveCompletion($0) && completionFeedback.entries[$0.id] == nil }
     }
 
     // MARK: - Inline quick add
@@ -656,6 +780,7 @@ struct TodayView: View {
                         completedTaskRow(task)
                     }
                 }
+                .fluidRowHighlightScope(cornerRadius: TaskRow.cornerRadius)
                 .padding(10)
                 .glassModule(interactive: false, cornerRadius: 14)
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -686,6 +811,7 @@ struct TodayView: View {
         guard model.isUndoAvailable(token), visibleUndoToken == token else { return }
         withAnimation(motion.animation) {
             _ = completionPresentation.dismissUndo(token)
+            completionFeedback.cancel(taskID: token.taskID)
         }
         _ = model.enqueueUndo(token)
     }

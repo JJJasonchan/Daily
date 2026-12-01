@@ -129,7 +129,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(fixture.model.completionFraction, 0.5)
     }
 
-    func testTemplateActionsReloadRulesAndKeepHistoricalInstances() throws {
+    func testTemplateActionsReloadRulesAndKeepHistoricalInstances() async throws {
         let first = recurringTemplate(title: "First", sortIndex: 0)
         let second = recurringTemplate(title: "Second", sortIndex: 1_000)
         let historicalTask = DailyTask(
@@ -143,13 +143,15 @@ final class AppModelTests: XCTestCase {
         )
         try fixture.model.reload()
 
-        XCTAssertEqual(fixture.model.setTemplateEnabled(first, enabled: false), .success)
+        let disableResult = await fixture.model.setTemplateEnabled(first, enabled: false)
+        XCTAssertEqual(disableResult, .success)
         XCTAssertFalse(first.isEnabled)
 
         fixture.model.reorderTemplates(ids: [second.id, first.id])
         XCTAssertEqual(fixture.model.templates.map(\.id), [second.id, first.id])
 
-        XCTAssertEqual(fixture.model.deleteTemplate(first), .success)
+        let deleteResult = await fixture.model.deleteTemplate(first)
+        XCTAssertEqual(deleteResult, .success)
         XCTAssertEqual(fixture.model.templates.map(\.id), [second.id])
         XCTAssertEqual(fixture.repository.storedTasks.map(\.id), [historicalTask.id])
     }
@@ -197,25 +199,21 @@ final class AppModelTests: XCTestCase {
             )
         )
 
-        XCTAssertEqual(
-            TaskEditorRecurrenceStartDay.resolve(
-                template: template,
-                currentDay: fixture.model.currentDay
-            ),
-            originalStart
+        let oldScheduledTask = DailyTask(
+            templateID: template.id,
+            dayKey: day.rawValue,
+            titleSnapshot: "Read",
+            scheduledDayKey: originalStart.rawValue
         )
-        XCTAssertEqual(
-            TaskEditorRecurrenceStartDay.resolve(
-                template: nil,
-                currentDay: fixture.model.currentDay
-            ),
-            day
-        )
-
-        XCTAssertEqual(
-            TaskEditorScheduleState.resolve(task: nil, template: template),
-            TaskEditorScheduleState(day: originalStart, isExplicit: true)
-        )
+        XCTAssertEqual(TaskEditorScheduleState.initialDay(
+            task: oldScheduledTask, template: template, today: fixture.model.currentDay
+        ), originalStart)
+        XCTAssertEqual(TaskEditorScheduleState.initialDay(
+            task: oldScheduledTask, template: nil, today: fixture.model.currentDay
+        ), day)
+        XCTAssertEqual(TaskEditorScheduleState.initialDay(
+            task: nil, template: nil, today: fixture.model.currentDay
+        ), day)
     }
 
     func testDeletedTemplateLeavesTodayInstanceEditableWithoutRestoringTemplateOrChangingHistory() async throws {
@@ -235,7 +233,8 @@ final class AppModelTests: XCTestCase {
             tasks: [historicalTask, todayTask]
         )
         try fixture.model.reload()
-        XCTAssertEqual(fixture.model.deleteTemplate(template), .success)
+        let deleteResult = await fixture.model.deleteTemplate(template)
+        XCTAssertEqual(deleteResult, .success)
 
         let resolvedTemplate = fixture.model.editorTemplate(for: todayTask)
         XCTAssertNil(resolvedTemplate)
@@ -272,13 +271,11 @@ final class AppModelTests: XCTestCase {
         let orphanMode = TaskEditorMode.resolve(task: orphanTask, template: nil)
 
         XCTAssertEqual(orphanMode.title, "仅编辑今天的任务")
-        XCTAssertFalse(orphanMode.showsTaskType)
         XCTAssertFalse(orphanMode.showsRecurrence)
 
         let template = recurringTemplate(title: "Read", sortIndex: 0)
         let normalMode = TaskEditorMode.resolve(task: orphanTask, template: template)
         XCTAssertEqual(normalMode.title, "编辑任务")
-        XCTAssertTrue(normalMode.showsTaskType)
         XCTAssertTrue(normalMode.showsRecurrence)
     }
 
@@ -701,6 +698,7 @@ final class AppModelTests: XCTestCase {
         let complete = fixture.model.enqueueCompletion(task, completed: true)
         await fixture.notifications.waitUntilCancelIsBlocked()
         let uncomplete = fixture.model.enqueueCompletion(task, completed: false)
+        XCTAssertEqual(fixture.model.pendingCompletionTarget(taskID: task.id), false)
         for _ in 0..<5 { await Task.yield() }
 
         XCTAssertEqual(fixture.notifications.maximumConcurrentCompletionSyncCount, 1)
@@ -838,7 +836,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(result, .failure)
         XCTAssertFalse(result.shouldDismissEditor)
         XCTAssertEqual(fixture.model.todayTasks.map(\.id), existingIDs)
-        XCTAssertEqual(fixture.model.errorMessage, "任务标题不能为空。")
+        XCTAssertEqual(fixture.model.errorMessage, "请输入任务名称。")
     }
 
     func testNotificationFailureExplainsTaskWasSaved() async throws {
@@ -1080,6 +1078,7 @@ final class AppModelTests: XCTestCase {
             rolloverService: rolloverService,
             reminderSettingsService: reminderSettingsService,
             repository: repository,
+            memoService: MemoService(repository: InMemoryMemoRepository()),
             dayProvider: provider,
             notificationService: notificationService,
             lifecycleObserver: lifecycle,

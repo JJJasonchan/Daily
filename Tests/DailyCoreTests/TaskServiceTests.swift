@@ -124,20 +124,32 @@ final class TaskServiceTests: XCTestCase {
         XCTAssertEqual(templates.map(\.id), [enabled.id, disabled.id])
     }
 
-    func testDisabledRecurringTemplateRemainsQueryableAndCanBeReenabled() throws {
+    func testDisablingCancelsFutureAndReenablingRestoresNextMatchingOccurrence() async throws {
         let template = recurringTemplate(title: "Exercise")
-        let repository = TestTaskRepository(templates: [template])
-        let service = TaskService(repository: repository, notifications: RecordingNotificationScheduler())
+        template.priority = .medium
+        template.assignee = "Matt"
+        let todayTask = DailyTask(templateID: template.id, dayKey: day.rawValue, titleSnapshot: template.title)
+        let future = DailyTask(templateID: template.id, dayKey: "2026-08-13", titleSnapshot: template.title)
+        let repository = TestTaskRepository(templates: [template], tasks: [todayTask, future])
+        let notifications = RecordingNotificationScheduler()
+        let service = TaskService(repository: repository, notifications: notifications)
 
-        try service.setTemplateEnabled(id: template.id, enabled: false)
+        try await service.setTemplateEnabled(id: template.id, enabled: false, on: day, now: now)
 
         XCTAssertEqual(try service.recurringTemplates().map(\.id), [template.id])
         XCTAssertFalse(template.isEnabled)
+        XCTAssertEqual(repository.storedTasks.map(\.id), [todayTask.id])
+        XCTAssertEqual(notifications.cancelledTaskIDs, [future.id])
 
-        try service.setTemplateEnabled(id: template.id, enabled: true)
+        try await service.setTemplateEnabled(id: template.id, enabled: true, on: day, now: now)
+        try await service.setTemplateEnabled(id: template.id, enabled: true, on: day, now: now)
 
-        XCTAssertEqual(try service.recurringTemplates().map(\.id), [template.id])
         XCTAssertTrue(template.isEnabled)
+        XCTAssertEqual(repository.storedTasks.map(\.dayKey), [day.rawValue, "2026-08-13"])
+        let restoredTask = try XCTUnwrap(repository.storedTasks.last)
+        XCTAssertEqual(restoredTask.priority, .medium)
+        XCTAssertEqual(restoredTask.assignee, "Matt")
+        XCTAssertEqual(notifications.syncedTaskIDs, Array(repository.storedTasks.dropFirst()).map(\.id))
     }
 
     func testRecurringTemplateReorderAssignsSparseIndexesWithoutChangingDailyTasks() throws {
@@ -167,7 +179,7 @@ final class TaskServiceTests: XCTestCase {
         XCTAssertEqual(historicalTask.sortIndex, 700)
     }
 
-    func testDeleteRecurringTemplateKeepsEveryDailyTaskInstance() throws {
+    func testDeletingRecurringTemplateKeepsTodayAndHistoryAndCancelsFuture() async throws {
         let template = recurringTemplate(title: "Read")
         let historicalTask = DailyTask(
             templateID: template.id,
@@ -179,19 +191,19 @@ final class TaskServiceTests: XCTestCase {
             dayKey: day.rawValue,
             titleSnapshot: template.title
         )
+        let future = DailyTask(templateID: template.id, dayKey: "2026-08-15", titleSnapshot: template.title)
         let repository = TestTaskRepository(
             templates: [template],
-            tasks: [historicalTask, todayTask]
+            tasks: [historicalTask, todayTask, future]
         )
-        let service = TaskService(
-            repository: repository,
-            notifications: RecordingNotificationScheduler()
-        )
+        let notifications = RecordingNotificationScheduler()
+        let service = TaskService(repository: repository, notifications: notifications)
 
-        try service.deleteTemplate(id: template.id)
+        try await service.deleteTemplate(id: template.id, on: day)
 
         XCTAssertTrue(repository.storedTemplates.isEmpty)
         XCTAssertEqual(repository.storedTasks.map(\.id), [historicalTask.id, todayTask.id])
+        XCTAssertEqual(notifications.cancelledTaskIDs, [future.id])
     }
 
     func testDailyTaskFromDeletedRecurringTemplateCanStillBeCompleted() async throws {
@@ -211,7 +223,7 @@ final class TaskServiceTests: XCTestCase {
             notifications: notifications
         )
 
-        try service.deleteTemplate(id: template.id)
+        try await service.deleteTemplate(id: template.id, on: day)
         try await service.setCompleted(id: todayTask.id, completed: true, at: now)
 
         XCTAssertEqual(todayTask.completedAt, now)

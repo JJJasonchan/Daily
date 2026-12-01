@@ -78,21 +78,29 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(trigger.dateComponents.minute, 30)
     }
 
-    func testPersistentPastNominalTimeStartsAtNowPlusIntervalAndCreatesEightRequests() async throws {
+    func testPersistentPastNominalTimeKeepsRemainingFixedSlots() async throws {
         let task = makeTask(reminderMode: .persistent, hour: 8, minute: 0)
         let center = RecordingNotificationCenter()
         let service = NotificationService(center: center, calendar: calendar)
 
-        try await service.sync(task: task, persistentIntervalMinutes: 15, now: date(2026, 8, 12, 9, 0))
+        try await service.sync(task: task, persistentIntervalMinutes: 15, now: date(2026, 8, 12, 9, 1))
 
-        XCTAssertEqual(center.addedRequests.map(\.identifier), (0..<8).map { NotificationID.task(task.id, sequence: $0) })
-        let intervals = try center.addedRequests.map {
-            try XCTUnwrap($0.trigger as? UNTimeIntervalNotificationTrigger).timeInterval
-        }
-        XCTAssertEqual(intervals, [900, 1_800, 2_700, 3_600, 4_500, 5_400, 6_300, 7_200])
+        XCTAssertEqual(center.addedRequests.map(\.identifier), (5..<8).map { NotificationID.task(task.id, sequence: $0) })
+        let dates = try center.addedRequests.map(scheduledDate)
+        XCTAssertEqual(dates, [15, 30, 45].map { date(2026, 8, 12, 9, $0) })
+
+        try await service.rebuild(
+            tasks: [task],
+            settings: AppSettings(persistentIntervalMinutes: 15),
+            now: date(2026, 8, 12, 9, 16)
+        )
+        XCTAssertEqual(try center.pending.map(scheduledDate), Array(dates.dropFirst()))
+
+        try await service.sync(task: task, persistentIntervalMinutes: 15, now: date(2026, 8, 12, 9, 45))
+        XCTAssertTrue(center.pending.isEmpty)
     }
 
-    func testPersistentFutureNominalTimeUsesCalendarFirstThenIntervalFollowUps() async throws {
+    func testPersistentFutureNominalTimeSchedulesEightFixedSlots() async throws {
         let task = makeTask(reminderMode: .persistent, hour: 10, minute: 30)
         let center = RecordingNotificationCenter()
         let service = NotificationService(center: center, calendar: calendar)
@@ -100,11 +108,10 @@ final class NotificationServiceTests: XCTestCase {
         try await service.sync(task: task, persistentIntervalMinutes: 15, now: date(2026, 8, 12, 10, 0))
 
         XCTAssertEqual(center.addedRequests.count, 8)
-        XCTAssertTrue(center.addedRequests[0].trigger is UNCalendarNotificationTrigger)
-        let intervals = try center.addedRequests.dropFirst().map {
-            try XCTUnwrap($0.trigger as? UNTimeIntervalNotificationTrigger).timeInterval
-        }
-        XCTAssertEqual(intervals, [2_700, 3_600, 4_500, 5_400, 6_300, 7_200, 8_100])
+        XCTAssertEqual(
+            try center.addedRequests.map(scheduledDate),
+            (0..<8).map { date(2026, 8, 12, 10, 30).addingTimeInterval(TimeInterval($0 * 900)) }
+        )
     }
 
     func testCancelRemovesEveryPendingIdentifierWithTaskPrefixOnly() async {
@@ -143,7 +150,7 @@ final class NotificationServiceTests: XCTestCase {
     }
 
     func testRebuildRemovesStaleTaskRequestsAndSchedulesOnlyTodaysIncompleteTasks() async throws {
-        let todayIncomplete = makeTask(reminderMode: .persistent, hour: 8, minute: 0)
+        let todayIncomplete = makeTask(reminderMode: .persistent, hour: 10, minute: 30)
         let futureIncomplete = makeTask(
             dayKey: "2026-08-13",
             reminderMode: .once,
@@ -264,6 +271,12 @@ final class NotificationServiceTests: XCTestCase {
             XCTAssertEqual(error as? ReminderSettingsError, .notificationSyncFailed)
         }
         XCTAssertEqual(repository.saveCallCount, 1)
+    }
+
+    private func scheduledDate(_ request: UNNotificationRequest) throws -> Date {
+        let trigger = try XCTUnwrap(request.trigger as? UNCalendarNotificationTrigger)
+        XCTAssertFalse(trigger.repeats)
+        return try XCTUnwrap(trigger.dateComponents.date)
     }
 
     private func makeTask(

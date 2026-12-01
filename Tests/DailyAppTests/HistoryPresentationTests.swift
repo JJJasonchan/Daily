@@ -101,6 +101,7 @@ final class HistoryPresentationTests: XCTestCase {
                 notifications: notifications
             ),
             repository: repository,
+            memoService: MemoService(repository: InMemoryMemoRepository()),
             dayProvider: provider,
             notificationService: NotificationService(
                 center: HistoryNotificationCenterClient(),

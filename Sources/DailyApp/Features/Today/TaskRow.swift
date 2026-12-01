@@ -7,6 +7,19 @@ enum TaskRowState {
     }
 }
 
+struct TodayCompletionButtonAnchors: PreferenceKey {
+    struct ButtonAnchor {
+        let bounds: Anchor<CGRect>
+        let isHighlighted: Bool
+    }
+
+    static var defaultValue: [UUID: ButtonAnchor] { [:] }
+
+    static func reduce(value: inout [UUID: ButtonAnchor], nextValue: () -> [UUID: ButtonAnchor]) {
+        value.merge(nextValue(), uniquingKeysWith: { current, _ in current })
+    }
+}
+
 struct TaskRow: View {
     static let rowHeight: CGFloat = 58
     static let cornerRadius: CGFloat = 15
@@ -15,7 +28,6 @@ struct TaskRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isFocused: Bool
     @FocusState private var isCheckboxFocused: Bool
-    @GestureState private var isPressing = false
     @State private var isHovered = false
 
     let task: DailyTask
@@ -26,6 +38,8 @@ struct TaskRow: View {
     let onEdit: () -> Void
     let onDelete: (DeleteScope) -> Void
     var metadataInteraction: TodayMetadataInteraction? = nil
+    var completionPhase: TodayCompletionFeedback.Phase? = nil
+    var providesCompletionAnchor = false
 
     private var motion: MotionSpec {
         MotionTokens.resolved(MotionTokens.physical, reduceMotion: reduceMotion)
@@ -36,7 +50,12 @@ struct TaskRow: View {
     }
 
     private var rowOpacity: Double {
-        isCompleted ? 0.65 : 1
+        isCompleted && completionPhase == nil ? 0.65 : 1
+    }
+
+    private var isMetadataHighlighted: Bool {
+        guard let metadataInteraction, !isDragSource, !metadataInteraction.swipeOpen else { return false }
+        return metadataInteraction.focus.wrappedValue == task.id || isCheckboxFocused
     }
 
     var body: some View {
@@ -60,17 +79,7 @@ struct TaskRow: View {
                     onToggle()
                     return .handled
                 }
-                .onTapGesture(count: 2) {
-                    guard canEdit else { return }
-                    onEdit()
-                }
                 .onHover { isHovered = $0 }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 0)
-                        .updating($isPressing) { _, pressing, _ in
-                            pressing = true
-                        }
-                )
                 .accessibilityLabel(accessibilitySummary)
                 .accessibilityHint(canEdit ? "双击编辑" : "取消完成后可编辑")
                 .fluidRowHighlight(
@@ -87,6 +96,9 @@ struct TaskRow: View {
         HStack(spacing: 12) {
             Button(action: onToggle) {
                 checkboxImage(isHighlighted: false)
+                    .anchorPreference(key: TodayCompletionButtonAnchors.self, value: .bounds) {
+                        providesCompletionAnchor ? [task.id: .init(bounds: $0, isHighlighted: isMetadataHighlighted)] : [:]
+                    }
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
@@ -99,6 +111,7 @@ struct TaskRow: View {
                 metadataLabel(metadataInteraction)
             } else {
                 taskLabel(isHighlighted: false)
+                    .gesture(TapGesture(count: 2).onEnded { onEdit() }, isEnabled: canEdit)
                 Spacer(minLength: 8)
             }
         }
@@ -117,14 +130,12 @@ struct TaskRow: View {
                     lineWidth: 0.5
                 )
         }
-        .scaleEffect(metadataInteraction == nil && isPressing ? motion.pressScale : 1)
         .shadow(
             color: .primary.opacity(isDragSource ? 0.18 : 0.06),
             radius: isDragSource ? 14 : 5,
             y: isDragSource ? 7 : 2
         )
         .animation(motion.animation, value: isCompleted)
-        .animation(motion.animation, value: isPressing)
         .animation(motion.animation, value: isDragSource)
         .contextMenu {
             if canEdit {
@@ -147,25 +158,35 @@ struct TaskRow: View {
         .accessibilityElement(children: .contain)
     }
 
-    @ViewBuilder
     private func checkboxImage(isHighlighted: Bool) -> some View {
-        if metadataInteraction != nil, !isCompleted {
-            TodayMetadataMark()
-                .colorScheme(isHighlighted ? .dark : colorScheme)
-        } else {
-            legacyCheckboxImage(isHighlighted: isHighlighted)
+        Group {
+            if isCompleted && (completionPhase == nil || completionPhase == .bouncing || completionPhase == .leaving) {
+                Canvas { context, _ in
+                    let tint = Color(nsColor: ColorTokens.completionGreenColor(
+                        darkAppearance: isHighlighted || colorScheme == .dark
+                    ))
+                    let stroke = StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                    context.stroke(Path(ellipseIn: CGRect(x: 5, y: 5, width: 18, height: 18)),
+                                   with: .color(tint), style: stroke)
+                    let check = Path { path in
+                        path.move(to: CGPoint(x: 9.5, y: 14))
+                        path.addLine(to: CGPoint(x: 12.25, y: 16.75))
+                        path.addLine(to: CGPoint(x: 18.5, y: 10.5))
+                    }
+                    context.stroke(check, with: .color(tint), style: stroke)
+                }
+            } else if metadataInteraction != nil {
+                TodayMetadataMark()
+                    .colorScheme(isHighlighted ? .dark : colorScheme)
+            } else {
+                Image(systemName: "circle")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(isHighlighted ? Color.white : ColorTokens.checkboxIncomplete)
+            }
         }
-    }
-
-    private func legacyCheckboxImage(isHighlighted: Bool) -> some View {
-        let tint = isCompleted ? ColorTokens.checkboxComplete : ColorTokens.checkboxIncomplete
-        return Image(systemName: isCompleted ? "checkmark.circle.fill" : "circle")
-            .font(.system(size: 19, weight: .medium))
-            .foregroundStyle(isHighlighted ? Color.white : tint)
-            .contentTransition(.symbolEffect(.replace))
-            .symbolEffect(.bounce, value: isCompleted)
-            .scaleEffect(isCompleted ? 1.07 : 1)
-            .frame(width: 28, height: 28)
+        .frame(width: 28, height: 28)
+        .opacity(completionPhase == .drawing ? 0 : 1)
+        .animation(nil, value: completionPhase == .drawing)
     }
 
     private func highlightedRow(_ interaction: TodayMetadataInteraction?) -> some View {
