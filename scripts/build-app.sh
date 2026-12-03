@@ -51,7 +51,10 @@ mkdir -p -- "$staging_dir/Contents/MacOS" "$staging_dir/Contents/Resources"
 install -m 755 -- "$binary_dir/Daily" "$staging_dir/Contents/MacOS/Daily"
 install_name_tool -add_rpath @executable_path/../Frameworks "$staging_dir/Contents/MacOS/Daily"
 install -m 644 -- "$plist_path" "$staging_dir/Contents/Info.plist"
-install -m 644 -- "$project_dir/Sources/DailyApp/Resources/AppIcon.icns" "$staging_dir/Contents/Resources/AppIcon.icns"
+icon_info="$staging_dir/icon-info.plist"
+xcrun actool --compile "$staging_dir/Contents/Resources" --platform macosx --minimum-deployment-target 26.0 --app-icon AppIcon --output-partial-info-plist "$icon_info" "$project_dir/Sources/DailyApp/Resources/AppIcon.icon"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$staging_dir/Contents/Info.plist"
+rm -- "$icon_info"
 
 web_source_dir="$project_dir/Sources/DailyApp/Resources/Web"
 if [[ -d "$web_source_dir" ]]; then
